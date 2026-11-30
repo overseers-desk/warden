@@ -147,8 +147,9 @@ proc ::ui::build {} {
             debug_log "OAuth flow cancelled by user (window closed)"
         }
 
-        # Exit cleanly
-        destroy .
+        # exit rather than destroy ., so a prompt still waiting on its
+        # variable cannot keep the process alive with no window
+        exit
     }
 
     # Create main frame
