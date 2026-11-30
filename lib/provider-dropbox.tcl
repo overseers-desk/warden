@@ -49,12 +49,17 @@ proc dbx_call {token endpoint body_json} {
     set body_bytes [encoding convertto utf-8 $body_json]
     set tok [::http::geturl $url \
         -method POST \
+        -timeout 30000 \
         -query $body_bytes \
         -type "application/json; charset=utf-8" \
         -headers [list Authorization "Bearer $token"]]
+    set state [::http::status $tok]
     set status [::http::ncode $tok]
     set data [::http::data $tok]
     ::http::cleanup $tok
+    if {$state ne "ok"} {
+        error "Dropbox $endpoint: $state"
+    }
     if {$status >= 200 && $status < 300} {
         if {$data eq "" || $data eq "null"} { return [dict create] }
         return [::json::json2dict [combine_surrogate_escapes [encoding convertfrom utf-8 $data]]]
