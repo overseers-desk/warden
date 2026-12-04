@@ -3660,7 +3660,8 @@ proc ::ui::platform_label {platform} {
 }
 
 proc ::ui::live_entries {snap} {
-    # The fetched permissions as rows: {email name role via id owner link}.
+    # The fetched permissions as rows: {email name role via id owner link
+    # open}, open marking a link that admits whoever holds its URL.
     # OneDrive keeps its raw records; Dropbox arrives as its provider's ACL.
     set out {}
     if {[dict get $snap platform] eq "dropbox"} {
@@ -3668,12 +3669,12 @@ proc ::ui::live_entries {snap} {
         foreach {source via} {direct direct inherited inherited} {
             dict for {email role} [dict get $acl $source] {
                 lappend out [dict create email [string tolower $email] name "" role $role \
-                    via $via id "" owner 0 link 0]
+                    via $via id "" owner 0 link 0 open 0]
             }
         }
         foreach link [dict get $acl links] {
             lappend out [dict create email "" name "anyone with the link" role read \
-                via "link: [dict get $link url]" id "" owner 0 link 1]
+                via "link: [dict get $link url]" id "" owner 0 link 1 open 1]
         }
         return $out
     }
@@ -3682,19 +3683,17 @@ proc ::ui::live_entries {snap} {
         set owner [expr {"owner" in $roles}]
         set role [expr {$owner ? "owner" : ("write" in $roles ? "write" : "read")}]
         # A share link is a record with link.type; every record carries
-        # link.webUrl, the item's own address, so link alone says nothing
+        # link.webUrl, the item's own address, so link alone says nothing.
+        # open: it admits whoever holds the URL, redeemed or not
         set link [dict exists $perm link type]
+        set open [is_open_link_permission $perm]
         if {$link} {
             set via "link: [dict get $perm link type]"
             if {[dict exists $perm link scope]} { append via ", [dict get $perm link scope]" }
         } elseif {[is_inherited_permission $perm]} {
             set via "inherited"
-            if {[dict exists $perm inheritedFrom path]} {
-                set from [dict get $perm inheritedFrom path]
-                set cut [string first "root:" $from]
-                if {$cut >= 0} { set from [string range $from [expr {$cut + 5}] end] }
-                if {$from ne ""} { set via "inherited from $from" }
-            }
+            set from [od_inherited_source $perm]
+            if {$from ne ""} { set via "inherited from $from" }
         } else {
             set via "direct"
         }
@@ -3702,12 +3701,12 @@ proc ::ui::live_entries {snap} {
         set users [extract_users_from_perm $perm]
         if {[llength $users] == 0} {
             set name [expr {$link ? "anyone with the link" : "unnamed permission"}]
-            lappend out [dict create email "" name $name role $role via $via id $id owner $owner link $link]
+            lappend out [dict create email "" name $name role $role via $via id $id owner $owner link $link open $open]
             continue
         }
         foreach u $users {
             lappend out [dict create email [string tolower [lindex $u 1]] name [lindex $u 0] \
-                role $role via $via id $id owner $owner link $link]
+                role $role via $via id $id owner $owner link $link open $open]
         }
     }
     return $out
@@ -3892,9 +3891,10 @@ proc ::ui::access_insert_live {tree parent rid person pcell e violations model g
     if {[dict get $e owner]} {
         set scell "owner (not audited)"
         set stag {}
-    } elseif {[dict get $e link] && $email eq ""} {
-        # Links carry no account, and OneDrive's do not reach the audit yet
-        set scell "link: not checked by the audit"
+    } elseif {[dict get $e open]} {
+        # An open link is judged as a link even on the row of someone who
+        # redeemed it: the URL admits anyone, whatever that person is granted
+        set scell [expr {$model eq "" ? "" : "not governed"}]
         set stag {}
         foreach v $violations {
             switch [dict get $v type] {

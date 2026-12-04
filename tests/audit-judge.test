@@ -1,12 +1,15 @@
 # The audit's verdicts on an ACL already read, the part the browser's
-# Access tab shares with --audit and --enforce.
+# Access tab shares with --audit and --enforce; OneDrive permission
+# records read into that ACL; and what enforcement makes of a link.
 # Run: tclsh9.0 tests/audit-judge.test
 
 package require tcltest
 namespace import ::tcltest::*
 
 set here [file dirname [file normalize [info script]]]
+source [file join [file dirname $here] lib policy.tcl]
 source [file join [file dirname $here] lib audit.tcl]
+source [file join [file dirname $here] lib provider-onedrive.tcl]
 
 proc fentry {closed expected {effective ""}} {
     if {$effective eq ""} { set effective $expected }
@@ -69,5 +72,189 @@ test link-open {a listed link on an open folder is a note} -body {
 test folder-id-carried {each finding names the folder it was judged for} -body {
     dict get [lindex [audit_judge F9 [fentry 1 {a@x.example read}] [acl {} {}]] 0] id
 } -result F9
+
+# OneDrive permission records as Graph returns them, judged end to end.
+# Every record carries link.webUrl, the item's own address; a share link
+# is one that also carries link.type.
+
+proc perm {id role args} {
+    # args: -link {type scope}, -users {email ...}, -from path
+    set p [dict create id $id roles [list $role] \
+        link [dict create webUrl https://od.example/item]]
+    foreach {opt val} $args {
+        switch -- $opt {
+            -link {
+                lassign $val type scope
+                dict set p link [dict create type $type scope $scope \
+                    webUrl https://od.example/share/$id]
+            }
+            -users {
+                set ids {}
+                foreach email $val {
+                    lappend ids [dict create user [dict create displayName $email email $email]]
+                }
+                dict set p grantedToIdentities $ids
+            }
+            -from {
+                dict set p inheritedFrom [dict create id PARENT path /drive/root:$val]
+            }
+        }
+    }
+    return $p
+}
+
+proc od_judge {closed expected perms} {
+    return [audit_judge F1 [fentry $closed $expected] [od_acl_from_permissions $perms]]
+}
+
+test od-direct-grant {a plain grant is no link, though it carries link.webUrl} -body {
+    set perms [list [perm p1 write -users a@x.example]]
+    list [dict get [od_acl_from_permissions $perms] links] \
+        [kinds [od_judge 1 {a@x.example write} $perms]]
+} -result {{} {}}
+
+test od-anonymous-unredeemed {an anonymous link nobody redeemed is still a violation} -body {
+    set v [od_judge 1 {} [list [perm p1 write -link {edit anonymous}]]]
+    list [kinds $v] [dict get [lindex $v 0] detail]
+} -result {{{shared_link {}}} {anonymous edit link https://od.example/share/p1 on a closed collection}}
+
+test od-anonymous-open {the same link on an open folder is a note} -body {
+    kinds [od_judge 0 {} [list [perm p1 read -link {view anonymous}]]]
+} -result {{open_link {}}}
+
+test od-anonymous-redeemed-entitled {a redeemer the policy entitles keeps his grant; the link is still reported} -body {
+    kinds [od_judge 1 {a@x.example write} \
+        [list [perm p1 write -link {edit anonymous} -users a@x.example]]]
+} -result {{shared_link {}}}
+
+test od-anonymous-redeemed-stranger {an unentitled redeemer is an extra beside the link} -body {
+    kinds [od_judge 1 {} [list [perm p1 write -link {edit anonymous} -users b@x.example]]]
+} -result {{extra_user b@x.example} {shared_link {}}}
+
+test od-users-link {a users-scope link is its recipients' grants and nothing more} -body {
+    set perms [list [perm p1 read -link {view users} -users {a@x.example b@x.example}]]
+    list [dict get [od_acl_from_permissions $perms] links] \
+        [kinds [od_judge 1 {a@x.example read} $perms]]
+} -result {{} {{extra_user b@x.example}}}
+
+test od-organization-link {a link of any scope but users is open} -body {
+    kinds [od_judge 1 {} [list [perm p1 read -link {view organization}]]]
+} -result {{shared_link {}}}
+
+test od-inherited-link-closed {an inherited link is reported on the closed folder it reaches, naming its source} -body {
+    set v [od_judge 1 {} [list [perm p1 read -link {view anonymous} -from /Shared]]]
+    list [kinds $v] [dict get [lindex $v 0] detail]
+} -result {{{shared_link {}}} {anonymous view link https://od.example/share/p1, inherited from /Shared on a closed collection}}
+
+test od-inherited-link-open {on an open folder it is a note} -body {
+    kinds [od_judge 0 {} [list [perm p1 read -link {view anonymous} -from /Shared]]]
+} -result {{open_link {}}}
+
+test od-inherited-link-redeemed {its redeemer is judged as inherited access} -body {
+    kinds [od_judge 1 {} \
+        [list [perm p1 read -link {view anonymous} -users b@x.example -from /Shared]]]
+} -result {{leaked_inherited b@x.example} {shared_link {}}}
+
+# Enforcement over a fake provider whose ACLs are what ::live holds per
+# folder id. Removal works as OneDrive's does: it deletes every record
+# naming the account, a link record included.
+
+proc fake_provider {} {
+    return [dict create connect fake_connect get_item fake_get_item \
+        item_path fake_item_path get_acl fake_get_acl invite fake_invite \
+        remove fake_remove sever fake_sever]
+}
+proc fake_connect {remote mode} { return ctx }
+proc fake_get_item {ctx fid} { return [list ok {}] }
+proc fake_item_path {ctx item} { return "" }
+proc fake_get_acl {ctx fid} {
+    return [list ok [od_acl_from_permissions [dict get $::live $fid]]]
+}
+proc fake_invite {ctx fid email role} {
+    dict lappend ::live $fid [perm inv-$email $role -users $email]
+    return [list ok ""]
+}
+proc fake_remove {ctx fid emails} {
+    dict set ::live $fid [lmap p [dict get $::live $fid] {
+        set named [lmap u [extract_users_from_perm $p] { lindex $u 1 }]
+        if {[lindex $named 0] in $emails} { continue }
+        set p
+    }]
+    return [list $emails {}]
+}
+proc fake_sever {args} { error "nothing to sever in these tests" }
+proc enforce_run {expected perms} {
+    set ::live [dict create F1 $perms]
+    set ::logged {}
+    set ::enforce_log_cmd {lappend ::logged}
+    lassign [enforce_folder [fake_provider] {} F1 [fentry 1 $expected] 0] status changed left
+    set ::enforce_log_cmd ""
+    return [list $status $changed [kinds $left] \
+        [expr {[lsearch -glob $::logged "*verified*"] >= 0}] \
+        [expr {[lsearch -glob $::logged "*does not revoke links*"] >= 0}]]
+}
+
+test enforce-link-only {a folder whose one finding is a link is not passed as clean} -body {
+    enforce_run {a@x.example write} \
+        [list [perm p1 write -link {edit anonymous} -users a@x.example]]
+} -result {warning 0 {{shared_link {}}} 0 1}
+
+test enforce-link-after-fix {a fix beside a link is applied but the folder is not verified} -body {
+    enforce_run {a@x.example write} [list [perm p1 write -link {edit anonymous}]]
+} -result {warning 1 {{shared_link {}}} 0 1}
+
+test enforce-no-link {without a link the same fix verifies} -body {
+    enforce_run {a@x.example write} {}
+} -result {ok 1 {} 1 0}
+
+test enforce-removal-takes-link {removing an unentitled redeemer deletes the link record with him} -body {
+    enforce_run {} [list [perm p1 write -link {edit anonymous} -users b@x.example]]
+} -result {ok 1 {} 1 0}
+
+# The whole run: F1 lacks its grant, F2 holds its grant and whatever the
+# test adds. Exit 0 goes with "drive matches the policy".
+
+set policy [makeFile {
+version: 2
+people:
+  ana:
+    name: Ana Example
+    relationship: employee
+    reason: bookkeeping
+    accounts:
+      onedrive: a@x.example
+groups:
+  staff: {members: [ana]}
+collections:
+  tax:
+    closed: true
+    folders:
+      - {platform: onedrive, path: "/Tax", id: "F1"}
+  legal:
+    closed: true
+    folders:
+      - {platform: onedrive, path: "/Legal", id: "F2"}
+grants:
+  - {collection: tax, group: staff, roles: [write]}
+  - {collection: legal, group: staff, roles: [write]}
+} audit-judge-policy.yaml]
+
+proc provider_for {platform} { return [fake_provider] }
+proc cli_run {dry_run f2_extra} {
+    set ::live [dict create F1 {} F2 [list [perm g1 write -users a@x.example] {*}$f2_extra]]
+    set ::enforce_log_cmd {lappend ::logged}
+    set code [enforce_cli $::policy $dry_run 1 remote]
+    set ::enforce_log_cmd ""
+    return $code
+}
+
+test cli-link-elsewhere {a link on a folder with nothing to fix keeps the run from exiting clean} -body {
+    set link [list [perm p1 write -link {edit anonymous}]]
+    list [cli_run 0 $link] [cli_run 1 $link]
+} -match glob -output * -result {1 1}
+
+test cli-no-link {the same run without the link exits clean} -body {
+    list [cli_run 0 {}] [cli_run 1 {}]
+} -match glob -output * -result {0 0}
 
 cleanupTests

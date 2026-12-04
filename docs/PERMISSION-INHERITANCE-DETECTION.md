@@ -221,7 +221,7 @@ proc is_phantom_inheritance {perm access_token} {
 
 ### Link Permissions
 
-**Shared link permissions** may not have `inheritedFrom` but are not unique to the folder:
+**Shared link permissions** can be direct or inherited like any other. A share link is a record with `link.type`:
 
 ```json
 {
@@ -235,10 +235,13 @@ proc is_phantom_inheritance {perm access_token} {
 }
 ```
 
+Every permission record carries `link.webUrl`, the item's own address, so the presence of `link` alone proves nothing. `link.scope` is `anonymous`, `organization` or `users`. A `users` link is confined to the recipients named in `grantedToIdentities`; the others admit whoever holds the URL, and the audit reports those as links whether or not anyone has redeemed them.
+
 **Detection:**
 ```tcl
-proc is_link_permission {perm} {
-    return [dict exists $perm link]
+proc is_open_link_permission {perm} {
+    if {![dict exists $perm link type]} { return 0 }
+    return [expr {![dict exists $perm link scope] || [dict get $perm link scope] ne "users"}]
 }
 ```
 
@@ -263,7 +266,7 @@ proc is_owner_permission {perm} {
 | Inherited permission | Present, valid ID | Inheriting | No |
 | Unique permission | Absent | Broken inheritance | Yes |
 | Phantom inherited | Present, 404 ID | Broken (corrupted) | No |
-| Link permission | Absent, has `link` | N/A | Yes |
+| Link permission | Absent or present, has `link.type` | N/A | Yes, when not inherited |
 | Owner permission | Absent | N/A | No |
 
 ## Tool Implementation

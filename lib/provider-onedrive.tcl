@@ -630,25 +630,55 @@ proc od_get_acl {ctx fid} {
     return [list ok [od_acl_from_permissions $permissions]]
 }
 
+proc is_open_link_permission {perm} {
+    # Does this permission admit whoever holds its URL? A share link is a
+    # record with link.type; every record carries link.webUrl, the item's
+    # own address, so link alone says nothing. Scope users confines a link
+    # to its named recipients; any other scope, or none stated, is open.
+    if {![dict exists $perm link type]} { return 0 }
+    return [expr {![dict exists $perm link scope] || [dict get $perm link scope] ne "users"}]
+}
+
+proc od_inherited_source {perm} {
+    # Drive path of the folder an inherited permission comes from, "" when
+    # the record does not say
+    if {![dict exists $perm inheritedFrom path]} { return "" }
+    set from [dict get $perm inheritedFrom path]
+    set cut [string first "root:" $from]
+    if {$cut >= 0} { set from [string range $from [expr {$cut + 5}] end] }
+    return $from
+}
+
 proc od_acl_from_permissions {permissions} {
     # email -> role dicts for direct, inherited, and all non-owner
-    # permissions. links stays empty, and a link permission carries no
-    # email, so the audit does not see OneDrive link shares yet.
+    # permissions, plus links: one {url kind inherited source} per open
+    # link. Whoever has redeemed an open link is still read as a named
+    # grant, so such a link shows on both sides.
     set direct_perms {}
     set inherited_perms {}
+    set links {}
     foreach perm $permissions {
         if {[is_owner_permission $perm]} { continue }
-        if {[is_inherited_permission $perm]} {
+        set inherited [is_inherited_permission $perm]
+        if {$inherited} {
             lappend inherited_perms $perm
         } else {
             lappend direct_perms $perm
+        }
+        if {[is_open_link_permission $perm]} {
+            set link [dict get $perm link]
+            set kind [dict get $link type]
+            if {[dict exists $link scope]} { set kind "[dict get $link scope] $kind" }
+            lappend links [dict create \
+                url [expr {[dict exists $link webUrl] ? [dict get $link webUrl] : ""}] \
+                kind $kind inherited $inherited source [od_inherited_source $perm]]
         }
     }
     return [dict create \
         direct [extract_users_from_permissions $direct_perms] \
         inherited [extract_users_from_permissions $inherited_perms] \
         all [extract_users_from_permissions $permissions] \
-        links {}]
+        links $links]
 }
 
 proc od_invite {ctx fid email role} {

@@ -11,8 +11,12 @@
 # own entitlements; live inherited permissions are judged at their source,
 # so only inherited access exceeding the effective ACL is flagged here.
 # closed: true on a collection makes excess a violation; on open collections
-# it is reported but tolerated. Owner permissions are out of scope on both
-# sides.
+# it is reported but tolerated. A sharing link open to whoever holds its
+# URL exceeds every ACL, the policy having no way to grant one, so it is
+# reported on each folder it reaches, inherited or not: a violation on a
+# closed collection, a note on an open one. Enforcement has no action for
+# links: it reports them, and never calls a folder verified while one
+# stands. Owner permissions are out of scope on both sides.
 #
 # Drives are reached through a provider dict of proc names (connect,
 # get_item, item_path, get_acl, invite, remove, sever, capabilities);
@@ -135,20 +139,24 @@ proc audit_judge {fid fentry acl} {
         }
     }
 
-    # Shared links grant access to anyone holding the URL; a link on a
-    # closed folder is a violation, on an open one a note. OneDrive links
-    # arrive as permission entries and are judged above; this pass serves
-    # providers whose links live outside the member list.
-    if {[dict exists $acl links]} {
-        foreach link [dict get $acl links] {
-            set url [dict get $link url]
-            if {$closed} {
-                lappend violations [dict create type shared_link path $rel_path id $fid \
-                    email "" expected "" actual "" detail "$url on a closed collection"]
-            } else {
-                lappend violations [dict create type open_link path $rel_path id $fid \
-                    email "" expected "" actual "" detail "$url; open collection, tolerated"]
-            }
+    # A link grants access to anyone holding the URL, whoever has redeemed
+    # it so far: a violation on a closed folder, a note on an open one. An
+    # inherited link is reported here as well as at its source, because no
+    # entitlement covers it. Each is {url} plus, where the provider knows,
+    # kind, inherited and source.
+    foreach link [dict get $acl links] {
+        set what [dict get $link url]
+        if {[dict exists $link kind]} { set what "[dict get $link kind] link $what" }
+        if {[dict exists $link inherited] && [dict get $link inherited]} {
+            append what ", inherited"
+            if {[dict get $link source] ne ""} { append what " from [dict get $link source]" }
+        }
+        if {$closed} {
+            lappend violations [dict create type shared_link path $rel_path id $fid \
+                email "" expected "" actual "" detail "$what on a closed collection"]
+        } else {
+            lappend violations [dict create type open_link path $rel_path id $fid \
+                email "" expected "" actual "" detail "$what; open collection, tolerated"]
         }
     }
 
@@ -176,6 +184,15 @@ proc violation_is_informational {v} {
     # (id is authoritative), links on open collections, and account-wide
     # sweep findings do not fail an audit
     return [expr {[dict get $v type] in {open_extra open_inherited moved open_link phantom_share}}]
+}
+
+proc shared_link_findings {violations} {
+    # The link violations among the findings: the one kind that fails an
+    # audit and that enforcement cannot act on
+    return [lmap v $violations {
+        if {[dict get $v type] ne "shared_link"} { continue }
+        set v
+    }]
 }
 
 proc violation_display_name {model v} {
@@ -394,7 +411,8 @@ proc enforce_actions {fid fentry violations {only {}}} {
 proc enforce_folder {provider ctx fid fentry dry_run {only {}}} {
     # Bring one folder to its expected ACL (or the only-listed findings).
     # Returns {status changed_something violations_left actions} where
-    # status is ok | warning | error
+    # status is ok | warning | error. A shared link is beyond enforcement,
+    # so a folder carrying one ends as a warning, never as verified.
     lassign [audit_folder $provider $ctx $fid $fentry] violations live item_dict
     set rel_path [dict get $fentry path]
 
@@ -406,7 +424,12 @@ proc enforce_folder {provider ctx fid fentry dry_run {only {}}} {
     set actions [enforce_actions $fid $fentry $violations $only]
 
     if {[llength $actions] == 0} {
-        return [list ok 0 {} {}]
+        set links [shared_link_findings $violations]
+        if {[llength $links] == 0} {
+            return [list ok 0 {} {}]
+        }
+        enforce_log "  ⚠️  [llength $links] shared link(s) remain; enforcement does not revoke links"
+        return [list warning 0 $links {}]
     }
 
     if {$dry_run} {
@@ -500,6 +523,13 @@ proc enforce_folder {provider ctx fid fentry dry_run {only {}}} {
             }
             return [list ok 1 {} $actions]
         }
+        # Waiting does not make a link go away, unless a removal above
+        # took the link's record along with the account it named
+        if {[llength $removal_emails] == 0 && \
+            [llength [shared_link_findings $remaining]] == [llength $remaining]} {
+            enforce_log "  ⚠️  [llength $remaining] shared link(s) remain; enforcement does not revoke links"
+            return [list warning 1 $remaining $actions]
+        }
     }
     enforce_log "  ⚠️  still differs after enforcement"
     return [list warning 1 $remaining $actions]
@@ -556,6 +586,7 @@ proc enforce_cli {policy_path dry_run auto_yes remote_name {platform_filter ""}}
     print_policy_warnings $model
     set violations {}
     set dirty {}
+    set linked {}
     set audit_errors 0
     dict for {platform subplan} $plans {
         set provider [dict get $providers $platform]
@@ -568,11 +599,17 @@ proc enforce_cli {policy_path dry_run auto_yes remote_name {platform_filter ""}}
                     if {[list $platform $fid] ni $dirty} { lappend dirty [list $platform $fid] }
                 } elseif {[dict get $viol type] in {error not_found}} {
                     incr audit_errors
+                } elseif {[dict get $viol type] eq "shared_link"} {
+                    if {[list $platform $fid] ni $linked} { lappend linked [list $platform $fid] }
                 }
             }
         }
     }
     audit_print_report $violations $model text $multi
+    if {[llength $linked] > 0} {
+        puts "⚠️  [llength $linked] folder(s) carry a shared link on a closed collection; enforcement reports links and does not revoke them."
+        puts ""
+    }
 
     if {[llength $dirty] == 0} {
         puts "Nothing to enforce."
@@ -608,7 +645,7 @@ proc enforce_cli {policy_path dry_run auto_yes remote_name {platform_filter ""}}
     }
 
     if {$dry_run} {
-        return $exit_code
+        return [expr {$exit_code || [llength $linked] > 0}]
     }
 
     # A change at a parent cascades: an added user leaks an inherited copy
@@ -645,6 +682,11 @@ proc enforce_cli {policy_path dry_run auto_yes remote_name {platform_filter ""}}
     if {$audit_errors > 0} {
         puts "⚠️  $audit_errors folder(s) could not be audited and were not enforced; re-run."
         set exit_code 1
+    }
+    # A folder enforcement visited has had its links re-read and judged
+    # there; one it never visited still carries what the audit above found
+    foreach pf $linked {
+        if {$pf ni $dirty && $pf ni $repair} { set exit_code 1 }
     }
     if {$exit_code == 0} {
         puts "✅ Enforcement complete; drive matches the policy."
