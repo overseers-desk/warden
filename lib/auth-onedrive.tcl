@@ -787,7 +787,9 @@ proc oauth_handle_request {chan} {
         # Extract authorization code from request
         set code ""
         if {[regexp {GET\s+/\?code=([^&\s]+)} $line -> code]} {
-            set oauth(auth_code) $code
+            # The code arrives percent-encoded; oauth_exchange_token
+            # encodes it again for the token request.
+            set oauth(auth_code) [url_decode $code]
             debug_log "Received authorization code: [string range $code 0 20]..."
             
             # Read remaining headers (we don't need them but must consume them)
