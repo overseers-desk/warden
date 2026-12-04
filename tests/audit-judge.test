@@ -137,9 +137,20 @@ test od-users-link {a users-scope link is its recipients' grants and nothing mor
         [kinds [od_judge 1 {a@x.example read} $perms]]
 } -result {{} {{extra_user b@x.example}}}
 
-test od-organization-link {a link of any scope but users is open} -body {
+test od-organization-link {an organization link is open} -body {
     kinds [od_judge 1 {} [list [perm p1 read -link {view organization}]]]
 } -result {{shared_link {}}}
+
+test od-existing-access-link {an existingAccess link admits nobody new and is no finding} -body {
+    kinds [od_judge 1 {} [list [perm p1 read -link {view existingAccess}]]]
+} -result {}
+
+test od-scopeless-link {a link stating no scope is taken as open} -body {
+    set p [perm p1 read -link {view anonymous}]
+    dict unset p link scope
+    set v [od_judge 1 {} [list $p]]
+    list [kinds $v] [dict get [lindex $v 0] detail]
+} -result {{{shared_link {}}} {view link https://od.example/share/p1 on a closed collection}}
 
 test od-inherited-link-closed {an inherited link is reported on the closed folder it reaches, naming its source} -body {
     set v [od_judge 1 {} [list [perm p1 read -link {view anonymous} -from /Shared]]]
@@ -156,8 +167,8 @@ test od-inherited-link-redeemed {its redeemer is judged as inherited access} -bo
 } -result {{leaked_inherited b@x.example} {shared_link {}}}
 
 # Enforcement over a fake provider whose ACLs are what ::live holds per
-# folder id. Removal works as OneDrive's does: it deletes every record
-# naming the account, a link record included.
+# folder id. Removal works as OneDrive's does today: it deletes every
+# record naming the account, a link record included.
 
 proc fake_provider {} {
     return [dict create connect fake_connect get_item fake_get_item \
@@ -176,8 +187,11 @@ proc fake_invite {ctx fid email role} {
 }
 proc fake_remove {ctx fid emails} {
     dict set ::live $fid [lmap p [dict get $::live $fid] {
-        set named [lmap u [extract_users_from_perm $p] { lindex $u 1 }]
-        if {[lindex $named 0] in $emails} { continue }
+        set hit 0
+        foreach u [extract_users_from_perm $p] {
+            if {[lindex $u 1] in $emails} { set hit 1 }
+        }
+        if {$hit} { continue }
         set p
     }]
     return [list $emails {}]
@@ -191,7 +205,7 @@ proc enforce_run {expected perms} {
     set ::enforce_log_cmd ""
     return [list $status $changed [kinds $left] \
         [expr {[lsearch -glob $::logged "*verified*"] >= 0}] \
-        [expr {[lsearch -glob $::logged "*does not revoke links*"] >= 0}]]
+        [expr {[lsearch -glob $::logged "*shared link(s) remain*"] >= 0}]]
 }
 
 test enforce-link-only {a folder whose one finding is a link is not passed as clean} -body {
@@ -201,15 +215,19 @@ test enforce-link-only {a folder whose one finding is a link is not passed as cl
 
 test enforce-link-after-fix {a fix beside a link is applied but the folder is not verified} -body {
     enforce_run {a@x.example write} [list [perm p1 write -link {edit anonymous}]]
-} -result {warning 1 {{shared_link {}}} 0 1}
+} -result {warning 1 {{shared_link {}}} 0 0}
 
 test enforce-no-link {without a link the same fix verifies} -body {
     enforce_run {a@x.example write} {}
 } -result {ok 1 {} 1 0}
 
-test enforce-removal-takes-link {removing an unentitled redeemer deletes the link record with him} -body {
-    enforce_run {} [list [perm p1 write -link {edit anonymous} -users b@x.example]]
-} -result {ok 1 {} 1 0}
+# Existing behaviour, recorded and not endorsed: whether removing a
+# redeemer should take the link, and its other redeemers, is undecided.
+test enforce-removal-as-it-stands {today, removing one unentitled redeemer deletes the whole link record, the entitled co-redeemer's access with it} -body {
+    set r [enforce_run {a@x.example write} \
+        [list [perm p1 write -link {edit anonymous} -users {a@x.example b@x.example}]]]
+    list $r [llength [dict get [od_acl_from_permissions [dict get $::live F1]] links]]
+} -result {{warning 1 {{missing_user a@x.example}} 0 0} 0}
 
 # The whole run: F1 lacks its grant, F2 holds its grant and whatever the
 # test adds. Exit 0 goes with "drive matches the policy".
@@ -241,20 +259,38 @@ grants:
 
 proc provider_for {platform} { return [fake_provider] }
 proc cli_run {dry_run f2_extra} {
+    # {exit code, whether the run claimed the drive matches the policy}
     set ::live [dict create F1 {} F2 [list [perm g1 write -users a@x.example] {*}$f2_extra]]
     set ::enforce_log_cmd {lappend ::logged}
+    set out [open $::captured w]
+    set real [chan push stdout [list apply {{out cmd args} {
+        switch -- $cmd {
+            initialize { return {initialize finalize write} }
+            write { puts -nonewline $out [encoding convertfrom utf-8 [lindex $args 1]]; return "" }
+        }
+    }} $out]]
     set code [enforce_cli $::policy $dry_run 1 remote]
+    chan pop stdout
+    close $out
     set ::enforce_log_cmd ""
-    return $code
+    set in [open $::captured]
+    set text [read $in]
+    close $in
+    return [list $code [string match "*drive matches the policy*" $text]]
 }
+set captured [makeFile {} audit-judge-stdout.txt]
 
-test cli-link-elsewhere {a link on a folder with nothing to fix keeps the run from exiting clean} -body {
+test cli-link-elsewhere {a link on a folder with nothing to fix keeps the run from claiming a match} -body {
     set link [list [perm p1 write -link {edit anonymous}]]
     list [cli_run 0 $link] [cli_run 1 $link]
-} -match glob -output * -result {1 1}
+} -result {{1 0} {1 0}}
 
-test cli-no-link {the same run without the link exits clean} -body {
+test cli-link-on-fixed-folder {a link left on a folder that also had a removal does the same} -body {
+    cli_run 0 [list [perm p1 write -link {edit anonymous}] [perm g2 read -users b@x.example]]
+} -result {1 0}
+
+test cli-no-link {the same run without the link exits clean and says so} -body {
     list [cli_run 0 {}] [cli_run 1 {}]
-} -match glob -output * -result {0 0}
+} -result {{0 1} {0 0}}
 
 cleanupTests

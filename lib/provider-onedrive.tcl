@@ -634,9 +634,11 @@ proc is_open_link_permission {perm} {
     # Does this permission admit whoever holds its URL? A share link is a
     # record with link.type; every record carries link.webUrl, the item's
     # own address, so link alone says nothing. Scope users confines a link
-    # to its named recipients; any other scope, or none stated, is open.
+    # to its named recipients and existingAccess admits nobody new; any
+    # other scope, or none stated, is taken as open.
     if {![dict exists $perm link type]} { return 0 }
-    return [expr {![dict exists $perm link scope] || [dict get $perm link scope] ne "users"}]
+    return [expr {![dict exists $perm link scope] || \
+        [dict get $perm link scope] ni {users existingAccess}}]
 }
 
 proc od_inherited_source {perm} {

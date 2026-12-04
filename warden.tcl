@@ -3891,18 +3891,7 @@ proc ::ui::access_insert_live {tree parent rid person pcell e violations model g
     if {[dict get $e owner]} {
         set scell "owner (not audited)"
         set stag {}
-    } elseif {[dict get $e open]} {
-        # An open link is judged as a link even on the row of someone who
-        # redeemed it: the URL admits anyone, whatever that person is granted
-        set scell [expr {$model eq "" ? "" : "not governed"}]
-        set stag {}
-        foreach v $violations {
-            switch [dict get $v type] {
-                shared_link { set scell "❌ LINK on a closed collection"; set stag violation }
-                open_link { set scell "ℹ link, tolerated" }
-            }
-        }
-    } elseif {$email eq ""} {
+    } elseif {$email eq "" && ![dict get $e open]} {
         set scell "names no account; not audited"
         set stag {}
     } elseif {$model eq ""} {
@@ -3911,8 +3900,27 @@ proc ::ui::access_insert_live {tree parent rid person pcell e violations model g
     } elseif {!$governed} {
         set scell "not governed"
         set stag {}
+    } elseif {$email eq ""} {
+        set scell ""
+        set stag {}
     } else {
         lassign [::ui::state_cell $violations $email] scell stag
+    }
+    # An open link's verdict follows that of whoever redeemed it: the URL
+    # admits anyone, whatever that person is granted
+    if {[dict get $e open]} {
+        set sep [expr {$scell eq "" ? "" : "; "}]
+        foreach v $violations {
+            switch [dict get $v type] {
+                shared_link {
+                    append scell $sep "❌ LINK on a closed collection"
+                    if {$stag eq ""} { set stag violation }
+                }
+                open_link { append scell $sep "ℹ link, tolerated" }
+                default { continue }
+            }
+            break
+        }
     }
     set tags [list [expr {$role in {owner write} ? $role : "read"}]]
     if {[string match "inherited*" [dict get $e via]]} { lappend tags inherited }

@@ -235,13 +235,14 @@ proc is_phantom_inheritance {perm access_token} {
 }
 ```
 
-Every permission record carries `link.webUrl`, the item's own address, so the presence of `link` alone proves nothing. `link.scope` is `anonymous`, `organization` or `users`. A `users` link is confined to the recipients named in `grantedToIdentities`; the others admit whoever holds the URL, and the audit reports those as links whether or not anyone has redeemed them.
+Every permission record carries `link.webUrl`, the item's own address, so the presence of `link` alone proves nothing. `link.scope` is `anonymous`, `organization`, `users` or `existingAccess`. A `users` link is confined to the recipients named in `grantedToIdentities`, and an `existingAccess` link admits nobody who lacked access already. The others admit whoever holds the URL, and the audit reports those as links whether or not anyone has redeemed them; a link stating no scope is treated the same way.
 
 **Detection:**
 ```tcl
 proc is_open_link_permission {perm} {
     if {![dict exists $perm link type]} { return 0 }
-    return [expr {![dict exists $perm link scope] || [dict get $perm link scope] ne "users"}]
+    return [expr {![dict exists $perm link scope] || \
+        [dict get $perm link scope] ni {users existingAccess}}]
 }
 ```
 

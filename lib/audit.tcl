@@ -14,9 +14,11 @@
 # it is reported but tolerated. A sharing link open to whoever holds its
 # URL exceeds every ACL, the policy having no way to grant one, so it is
 # reported on each folder it reaches, inherited or not: a violation on a
-# closed collection, a note on an open one. Enforcement has no action for
-# links: it reports them, and never calls a folder verified while one
-# stands. Owner permissions are out of scope on both sides.
+# closed collection, a note on an open one. Enforcement has no action
+# aimed at a link, and does not call a closed-collection folder verified
+# while one stands. A link does go when enforcement removes an account
+# that redeemed it, the provider deleting every record that names the
+# account. Owner permissions are out of scope on both sides.
 #
 # Drives are reached through a provider dict of proc names (connect,
 # get_item, item_path, get_acl, invite, remove, sever, capabilities);
@@ -187,8 +189,8 @@ proc violation_is_informational {v} {
 }
 
 proc shared_link_findings {violations} {
-    # The link violations among the findings: the one kind that fails an
-    # audit and that enforcement cannot act on
+    # The link violations among the findings: they fail an audit, and
+    # enforcement plans nothing for them
     return [lmap v $violations {
         if {[dict get $v type] ne "shared_link"} { continue }
         set v
@@ -411,8 +413,9 @@ proc enforce_actions {fid fentry violations {only {}}} {
 proc enforce_folder {provider ctx fid fentry dry_run {only {}}} {
     # Bring one folder to its expected ACL (or the only-listed findings).
     # Returns {status changed_something violations_left actions} where
-    # status is ok | warning | error. A shared link is beyond enforcement,
-    # so a folder carrying one ends as a warning, never as verified.
+    # status is ok | warning | error. No action is planned for a shared
+    # link, so a closed-collection folder still carrying one ends as a
+    # warning, not as verified.
     lassign [audit_folder $provider $ctx $fid $fentry] violations live item_dict
     set rel_path [dict get $fentry path]
 
@@ -428,7 +431,7 @@ proc enforce_folder {provider ctx fid fentry dry_run {only {}}} {
         if {[llength $links] == 0} {
             return [list ok 0 {} {}]
         }
-        enforce_log "  ⚠️  [llength $links] shared link(s) remain; enforcement does not revoke links"
+        enforce_log "  ⚠️  [llength $links] shared link(s) remain; enforcement has no action for a link"
         return [list warning 0 $links {}]
     }
 
@@ -523,13 +526,6 @@ proc enforce_folder {provider ctx fid fentry dry_run {only {}}} {
             }
             return [list ok 1 {} $actions]
         }
-        # Waiting does not make a link go away, unless a removal above
-        # took the link's record along with the account it named
-        if {[llength $removal_emails] == 0 && \
-            [llength [shared_link_findings $remaining]] == [llength $remaining]} {
-            enforce_log "  ⚠️  [llength $remaining] shared link(s) remain; enforcement does not revoke links"
-            return [list warning 1 $remaining $actions]
-        }
     }
     enforce_log "  ⚠️  still differs after enforcement"
     return [list warning 1 $remaining $actions]
@@ -607,7 +603,7 @@ proc enforce_cli {policy_path dry_run auto_yes remote_name {platform_filter ""}}
     }
     audit_print_report $violations $model text $multi
     if {[llength $linked] > 0} {
-        puts "⚠️  [llength $linked] folder(s) carry a shared link on a closed collection; enforcement reports links and does not revoke them."
+        puts "⚠️  [llength $linked] folder(s) carry a shared link on a closed collection; enforcement has no action for a link, which goes only if removing an account that redeemed it deletes it."
         puts ""
     }
 
