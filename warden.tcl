@@ -3687,20 +3687,22 @@ proc ::ui::live_entries {snap} {
         # open: it admits whoever holds the URL, redeemed or not
         set link [dict exists $perm link type]
         set open [is_open_link_permission $perm]
-        if {$link} {
-            set via "link: [dict get $perm link type]"
-            if {[dict exists $perm link scope]} { append via ", [dict get $perm link scope]" }
-        } elseif {[is_inherited_permission $perm]} {
+        set via "direct"
+        if {[is_inherited_permission $perm]} {
             set via "inherited"
             set from [od_inherited_source $perm]
-            if {$from ne ""} { set via "inherited from $from" }
-        } else {
-            set via "direct"
+            if {$from ne ""} { append via " from $from" }
+        }
+        if {$link} {
+            set how "link: [dict get $perm link type]"
+            if {[dict exists $perm link scope]} { append how ", [dict get $perm link scope]" }
+            set via [expr {$via eq "direct" ? $how : "$how, $via"}]
         }
         set id [expr {$owner ? "" : [dict get $perm id]}]
         set users [extract_users_from_perm $perm]
         if {[llength $users] == 0} {
-            set name [expr {$link ? "anyone with the link" : "unnamed permission"}]
+            set name [expr {$open ? "anyone with the link" : \
+                $link ? "restricted link, nobody named" : "unnamed permission"}]
             lappend out [dict create email "" name $name role $role via $via id $id owner $owner link $link open $open]
             continue
         }
@@ -3923,7 +3925,7 @@ proc ::ui::access_insert_live {tree parent rid person pcell e violations model g
         }
     }
     set tags [list [expr {$role in {owner write} ? $role : "read"}]]
-    if {[string match "inherited*" [dict get $e via]]} { lappend tags inherited }
+    if {[string match "*inherited*" [dict get $e via]]} { lappend tags inherited }
     if {$stag ne ""} { lappend tags $stag }
     $tree insert $parent end -id $rid -text $person \
         -values [list [expr {$email ne "" ? $email : "—"}] $pcell $role [dict get $e via] $scell [dict get $e id]] \

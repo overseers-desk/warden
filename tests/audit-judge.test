@@ -197,11 +197,20 @@ proc fake_remove {ctx fid emails} {
     return [list $emails {}]
 }
 proc fake_sever {args} { error "nothing to sever in these tests" }
+proc unwaited {script} {
+    # Run script with the settle waits cut out: a fake drive settles at once
+    rename ::after ::real_after
+    proc ::after {args} {}
+    try { uplevel 1 $script } finally {
+        rename ::after {}
+        rename ::real_after ::after
+    }
+}
 proc enforce_run {expected perms} {
     set ::live [dict create F1 $perms]
     set ::logged {}
     set ::enforce_log_cmd {lappend ::logged}
-    lassign [enforce_folder [fake_provider] {} F1 [fentry 1 $expected] 0] status changed left
+    unwaited { lassign [enforce_folder [fake_provider] {} F1 [fentry 1 $expected] 0] status changed left }
     set ::enforce_log_cmd ""
     return [list $status $changed [kinds $left] \
         [expr {[lsearch -glob $::logged "*verified*"] >= 0}] \
@@ -213,24 +222,43 @@ test enforce-link-only {a folder whose one finding is a link is not passed as cl
         [list [perm p1 write -link {edit anonymous} -users a@x.example]]
 } -result {warning 0 {{shared_link {}}} 0 1}
 
-test enforce-link-after-fix {a fix beside a link is applied but the folder is not verified} -body {
+test enforce-link-after-fix {a fix beside a link is applied, and the folder ends unverified with the link named} -body {
     enforce_run {a@x.example write} [list [perm p1 write -link {edit anonymous}]]
-} -result {warning 1 {{shared_link {}}} 0 0}
+} -result {warning 1 {{shared_link {}}} 0 1}
 
 test enforce-no-link {without a link the same fix verifies} -body {
     enforce_run {a@x.example write} {}
 } -result {ok 1 {} 1 0}
 
-# Existing behaviour, recorded and not endorsed: whether removing a
-# redeemer should take the link, and its other redeemers, is undecided.
-test enforce-removal-as-it-stands {today, removing one unentitled redeemer deletes the whole link record, the entitled co-redeemer's access with it} -body {
-    set r [enforce_run {a@x.example write} \
-        [list [perm p1 write -link {edit anonymous} -users {a@x.example b@x.example}]]]
-    list $r [llength [dict get [od_acl_from_permissions [dict get $::live F1]] links]]
-} -result {{warning 1 {{missing_user a@x.example}} 0 0} 0}
+# OneDrive's own removal over fixture permissions, the Graph calls
+# stubbed. Existing behaviour, recorded and not endorsed: whether removing
+# a redeemer should take the link and its other redeemers is undecided.
 
-# The whole run: F1 lacks its grant, F2 holds its grant and whatever the
-# test adds. Exit 0 goes with "drive matches the policy".
+test od-remove-as-it-stands {today, removing one redeemer deletes the whole link record, the other redeemer's access with it} -setup {
+    rename get_folder_permissions real_get_folder_permissions
+    rename remove_permission real_remove_permission
+    proc get_folder_permissions {fid token} { return [list ok $::perms] }
+    proc remove_permission {fid pid token} {
+        set ::perms [lmap p $::perms { if {[dict get $p id] eq $pid} { continue }; set p }]
+        return [list ok ""]
+    }
+} -body {
+    set ::perms [list [perm p1 write -link {edit anonymous} -users {a@x.example b@x.example}] \
+        [perm p2 read -users c@x.example]]
+    unwaited { set r [enforce_remove_emails F1 b@x.example token] }
+    list $r [lmap p $::perms { dict get $p id }]
+} -cleanup {
+    rename get_folder_permissions {}
+    rename remove_permission {}
+    rename real_get_folder_permissions get_folder_permissions
+    rename real_remove_permission remove_permission
+} -result {{b@x.example {}} p2}
+
+# The whole run over three closed folders, each granted to a@x.example:
+# F1 /Tax lacks the grant unless a test supplies it, F2 /Legal and F3
+# /Tax/Sub hold it. Only exit 0 of a real run says "drive matches the
+# policy". A dry run exits 1 as well when a closed-collection link stands,
+# because the real run it previews could not reach a match.
 
 set policy [makeFile {
 version: 2
@@ -252,45 +280,129 @@ collections:
     closed: true
     folders:
       - {platform: onedrive, path: "/Legal", id: "F2"}
+  tax-sub:
+    closed: true
+    folders:
+      - {platform: onedrive, path: "/Tax/Sub", id: "F3"}
 grants:
   - {collection: tax, group: staff, roles: [write]}
   - {collection: legal, group: staff, roles: [write]}
+  - {collection: tax-sub, group: staff, roles: [write]}
 } audit-judge-policy.yaml]
 
 proc provider_for {platform} { return [fake_provider] }
-proc cli_run {dry_run f2_extra} {
-    # {exit code, whether the run claimed the drive matches the policy}
-    set ::live [dict create F1 {} F2 [list [perm g1 write -users a@x.example] {*}$f2_extra]]
+proc cli_run {dry_run {extra {}}} {
+    # extra: folder id -> permissions beyond the defaults above.
+    # Returns {exit code, whether the run claimed the drive matches}; the
+    # run's output stays in ::said.
+    set held [list [perm g1 write -users a@x.example]]
+    set ::live [dict create F1 {} F2 $held F3 $held]
+    dict for {fid perms} $extra { dict lappend ::live $fid {*}$perms }
     set ::enforce_log_cmd {lappend ::logged}
     set out [open $::captured w]
-    set real [chan push stdout [list apply {{out cmd args} {
+    chan push stdout [list apply {{out cmd args} {
         switch -- $cmd {
             initialize { return {initialize finalize write} }
             write { puts -nonewline $out [encoding convertfrom utf-8 [lindex $args 1]]; return "" }
         }
-    }} $out]]
-    set code [enforce_cli $::policy $dry_run 1 remote]
-    chan pop stdout
-    close $out
-    set ::enforce_log_cmd ""
+    }} $out]
+    try {
+        unwaited { set code [enforce_cli $::policy $dry_run 1 remote] }
+    } finally {
+        chan pop stdout
+        close $out
+        set ::enforce_log_cmd ""
+    }
     set in [open $::captured]
-    set text [read $in]
+    set ::said [read $in]
     close $in
-    return [list $code [string match "*drive matches the policy*" $text]]
+    return [list $code [string match "*drive matches the policy*" $::said]]
 }
 set captured [makeFile {} audit-judge-stdout.txt]
+set anon [list [perm p1 write -link {edit anonymous}]]
 
 test cli-link-elsewhere {a link on a folder with nothing to fix keeps the run from claiming a match} -body {
-    set link [list [perm p1 write -link {edit anonymous}]]
-    list [cli_run 0 $link] [cli_run 1 $link]
+    list [cli_run 0 [dict create F2 $anon]] [cli_run 1 [dict create F2 $anon]]
 } -result {{1 0} {1 0}}
 
 test cli-link-on-fixed-folder {a link left on a folder that also had a removal does the same} -body {
-    cli_run 0 [list [perm p1 write -link {edit anonymous}] [perm g2 read -users b@x.example]]
+    cli_run 0 [dict create F2 [list {*}$anon [perm g2 read -users b@x.example]]]
 } -result {1 0}
 
+test cli-link-below-changed {a link on a folder re-checked below a changed parent does the same} -body {
+    list [cli_run 0 [dict create F3 $anon]] [string match "*Re-checking 1 folder*" $::said]
+} -result {{1 0} 1}
+
+test cli-link-nothing-to-enforce {with nothing to fix, a standing link still fails the run} -body {
+    list [cli_run 0 [dict create F1 [list [perm g1 write -users a@x.example]] F2 $anon]] \
+        [string match "*Nothing to enforce.*" $::said]
+} -result {{1 0} 1}
+
 test cli-no-link {the same run without the link exits clean and says so} -body {
-    list [cli_run 0 {}] [cli_run 1 {}]
+    list [cli_run 0] [cli_run 1]
 } -result {{0 1} {0 0}}
+
+# The Access tab's rows. warden.tcl starts the application when sourced,
+# so the two procs are lifted out of it by name.
+
+proc lift {name} {
+    set f [open [file join [file dirname $::here] warden.tcl]]
+    set text [read $f]
+    close $f
+    set from [string first "\nproc $name " $text]
+    if {$from < 0} { error "no proc $name in warden.tcl" }
+    uplevel #0 [string range $text $from [string first "\n\}\n" $text $from]+2]
+}
+namespace eval ::ui {}
+lift ::ui::live_entries
+lift ::ui::state_cell
+lift ::ui::access_insert_live
+
+proc rows {perms {field via}} {
+    return [lmap e [::ui::live_entries [dict create platform onedrive permissions $perms]] {
+        list [dict get $e email] [dict get $e $field]
+    }]
+}
+proc state_shown {violations perms} {
+    # State column and tags of each row, for a governed folder
+    set ::shown {}
+    proc tree {insert parent end args} {
+        lappend ::shown [list [lindex [dict get $args -values] 4] [dict get $args -tags]]
+    }
+    foreach e [::ui::live_entries [dict create platform onedrive permissions $perms]] {
+        ::ui::access_insert_live tree p r person cell $e $violations model 1
+    }
+    return $::shown
+}
+proc finding {type email {expected ""}} {
+    return [dict create type $type email $email expected $expected actual "" detail ""]
+}
+
+test access-open-flag {only a link that admits any holder is marked open} -body {
+    rows [list [perm p1 write -users a@x.example] \
+        [perm p2 read -link {view anonymous} -users b@x.example] \
+        [perm p3 read -link {view users} -users c@x.example] \
+        [perm p4 read -link {view existingAccess}]] open
+} -result {{a@x.example 0} {b@x.example 1} {c@x.example 0} {{} 0}}
+
+test access-link-naming {an unredeemed link is named for what it admits} -body {
+    rows [list [perm p1 read -link {view anonymous}] [perm p2 read -link {view users}]] name
+} -result {{{} {anyone with the link}} {{} {restricted link, nobody named}}}
+
+test access-link-inherited {a link row keeps where it is inherited from} -body {
+    rows [list [perm p1 read -link {view anonymous} -from /Shared] \
+        [perm p2 read -users a@x.example -from /Shared] \
+        [perm p3 read -link {view anonymous}]]
+} -result {{{} {link: view, anonymous, inherited from /Shared}} {a@x.example {inherited from /Shared}} {{} {link: view, anonymous}}}
+
+test access-both-verdicts {a redeemer's own verdict stands beside the link's} -body {
+    state_shown [list [finding missing_user a@x.example write] [finding shared_link ""]] \
+        [list [perm p1 read -link {view anonymous} -users a@x.example]]
+} -result {{{❌ MISSING — invite as write; ❌ LINK on a closed collection} {read missing}}}
+
+test access-link-alone {an unredeemed link shows the link verdict; a plain grant beside it does not} -body {
+    state_shown [list [finding shared_link ""]] \
+        [list [perm p1 read -link {view anonymous}] [perm p2 read -users a@x.example]]
+} -result {{{❌ LINK on a closed collection} {read violation}} {{✓ matches policy} read}}
 
 cleanupTests

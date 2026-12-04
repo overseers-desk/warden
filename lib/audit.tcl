@@ -15,10 +15,8 @@
 # URL exceeds every ACL, the policy having no way to grant one, so it is
 # reported on each folder it reaches, inherited or not: a violation on a
 # closed collection, a note on an open one. Enforcement has no action
-# aimed at a link, and does not call a closed-collection folder verified
-# while one stands. A link does go when enforcement removes an account
-# that redeemed it, the provider deleting every record that names the
-# account. Owner permissions are out of scope on both sides.
+# for a link, and does not call a closed-collection folder verified while
+# one stands. Owner permissions are out of scope on both sides.
 #
 # Drives are reached through a provider dict of proc names (connect,
 # get_item, item_path, get_acl, invite, remove, sever, capabilities);
@@ -145,13 +143,16 @@ proc audit_judge {fid fentry acl} {
     # it so far: a violation on a closed folder, a note on an open one. An
     # inherited link is reported here as well as at its source, because no
     # entitlement covers it. Each is {url} plus, where the provider knows,
-    # kind, inherited and source.
-    foreach link [dict get $acl links] {
+    # kind, inherited and source; a provider without links may omit the key.
+    set links [expr {[dict exists $acl links] ? [dict get $acl links] : {}}]
+    foreach link $links {
         set what [dict get $link url]
         if {[dict exists $link kind]} { set what "[dict get $link kind] link $what" }
         if {[dict exists $link inherited] && [dict get $link inherited]} {
             append what ", inherited"
-            if {[dict get $link source] ne ""} { append what " from [dict get $link source]" }
+            if {[dict exists $link source] && [dict get $link source] ne ""} {
+                append what " from [dict get $link source]"
+            }
         }
         if {$closed} {
             lappend violations [dict create type shared_link path $rel_path id $fid \
@@ -526,8 +527,17 @@ proc enforce_folder {provider ctx fid fentry dry_run {only {}}} {
             }
             return [list ok 1 {} $actions]
         }
+        # Settling cannot clear a link nothing here acted on; after a
+        # removal it can, where the provider deleted the link's record
+        # along with the account that had redeemed it
+        set links [shared_link_findings $remaining]
+        if {[llength $removal_emails] == 0 && [llength $links] == [llength $remaining]} { break }
     }
-    enforce_log "  ⚠️  still differs after enforcement"
+    set msg "still differs after enforcement"
+    if {[llength $links] > 0} {
+        append msg ": [llength $links] shared link(s) remain, and enforcement has no action for a link"
+    }
+    enforce_log "  ⚠️  $msg"
     return [list warning 1 $remaining $actions]
 }
 
@@ -603,7 +613,7 @@ proc enforce_cli {policy_path dry_run auto_yes remote_name {platform_filter ""}}
     }
     audit_print_report $violations $model text $multi
     if {[llength $linked] > 0} {
-        puts "⚠️  [llength $linked] folder(s) carry a shared link on a closed collection; enforcement has no action for a link, which goes only if removing an account that redeemed it deletes it."
+        puts "⚠️  [llength $linked] folder(s) carry a shared link on a closed collection; enforcement has no action for a link, so revoke it on the drive."
         puts ""
     }
 
